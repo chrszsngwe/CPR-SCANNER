@@ -1,0 +1,166 @@
+import streamlit as st
+import pandas as pd
+import yfinance as yf
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime
+import warnings
+warnings.filterwarnings("ignore")
+
+# --- Page Configuration ---
+st.set_page_config(page_title="AI CPR Scanner", page_icon="🤖", layout="wide")
+
+# --- Caching Data Fetching for Web Performance ---
+@st.cache_data(ttl=3600) # Caches data for 1 hour to prevent API rate limits
+def fetch_ticker_data(ticker):
+    try:
+        data = yf.download(ticker, period="1y", interval="1d", progress=False, auto_adjust=True)
+        if data.empty or len(data) < 20:
+            return None
+        return data
+    except:
+        return None
+
+# --- CPR Logic ---
+def calculate_cpr(prev_high, prev_low, prev_close):
+    p = (prev_high + prev_low + prev_close) / 3
+    bc = (prev_high + prev_low) / 2
+    tc = p - bc + p
+    return p, tc, bc
+
+def get_trend_bias(current_price, tc, bc):
+    if current_price > tc:
+        return "Bullish 🟢"
+    elif current_price < bc:
+        return "Bearish 🔴"
+    else:
+        return "Neutral ⚪"
+
+def is_thin_cpr(tc, bc, p, threshold_pct):
+    width = abs(tc - bc)
+    return (width / p) * 100 <= threshold_pct
+
+def process_asset(ticker, threshold_pct):
+    data = fetch_ticker_data(ticker)
+    if data is None:
+        return None
+
+    try:
+        current_price = data['Close'].iloc[-1]
+
+        # --- Daily CPR ---
+        d_prev = data.iloc[-2]
+        d_p, d_tc, d_bc = calculate_cpr(d_prev['High'], d_prev['Low'], d_prev['Close'])
+        d_thin = is_thin_cpr(d_tc, d_bc, d_p, threshold_pct)
+        d_bias = get_trend_bias(current_price, d_tc, d_bc)
+
+        # --- Weekly CPR ---
+        weekly_data = data.resample('W').agg({'High':'max', 'Low':'min', 'Open':'first', 'Close':'last'}).dropna()
+        if len(weekly_data) < 2: return None
+        w_prev = weekly_data.iloc[-2]
+        w_p, w_tc, w_bc = calculate_cpr(w_prev['High'], w_prev['Low'], w_prev['Close'])
+        w_thin = is_thin_cpr(w_tc, w_bc, w_p, threshold_pct)
+        w_bias = get_trend_bias(current_price, w_tc, w_bc)
+
+        # --- Monthly CPR ---
+        monthly_data = data.resample('ME').agg({'High':'max', 'Low':'min', 'Open':'first', 'Close':'last'}).dropna()
+        if len(monthly_data) < 2: return None
+        m_prev = monthly_data.iloc[-2]
+        m_p, m_tc, m_bc = calculate_cpr(m_prev['High'], m_prev['Low'], m_prev['Close'])
+        m_thin = is_thin_cpr(m_tc, m_bc, m_p, threshold_pct)
+        m_bias = get_trend_bias(current_price, m_tc, m_bc)
+
+        # --- Combos & Bias ---
+        dual_combo = d_thin and w_thin
+        tri_combo = d_thin and w_thin and m_thin
+
+        biases = [d_bias, w_bias, m_bias]
+        if biases.count("Bullish 🟢") >= 2:
+            overall_bias = "Bullish 🟢"
+        elif biases.count("Bearish 🔴") >= 2:
+            overall_bias = "Bearish 🔴"
+        else:
+            overall_bias = "Mixed/Neutral ⚪"
+
+        return {
+            "Asset": ticker,
+            "Price": round(current_price, 4),
+            "Daily Thin": "✅" if d_thin else "❌",
+            "Weekly Thin": "✅" if w_thin else "❌",
+            "Monthly Thin": "✅" if m_thin else "❌",
+            "Dual Combo (D+W)": "🔥 YES" if dual_combo else "",
+            "Tri Combo (M+W+D)": "🚀 YES" if tri_combo else "",
+            "Daily Bias": d_bias,
+            "Weekly Bias": w_bias,
+            "Monthly Bias": m_bias,
+            "Overall Bias": overall_bias
+        }
+    except Exception as e:
+        return None
+
+# --- UI Layout ---
+st.markdown("""
+    <h1 style='text-align: center; color: #2C3E50;'>🤖 AI Camarilla CPR Web Scanner</h1>
+    <h4 style='text-align: center; color: #7F8C8D;'>Identifies Thin Pivots, Dual/Tri Combos, and Trend Bias</h4>
+    <hr style='border: 1px solid #3498DB;'>
+""", unsafe_allow_html=True)
+
+# Sidebar
+st.sidebar.header("⚙️ Scanner Configuration")
+thin_threshold = st.sidebar.slider("Thin Pivot Threshold (%)", 0.1, 3.0, 0.5, step=0.1)
+st.sidebar.markdown("### Asset Universe")
+st.sidebar.info("Modify the code to add your custom Forex, Crypto, or Stock tickers.")
+
+# Define Asset Universe (Yahoo Finance Tickers)
+assets = [
+    "BTC-USD", "ETH-USD", "SOL-USD", "BNB-USD", "XRP-USD", "ADA-USD", "DOGE-USD",
+    "EURUSD=X", "GBPUSD=X", "USDJPY=X", "AUDUSD=X", "USDCAD=X", "NZDUSD=X", "USDCHF=X",
+    "^GSPC", "^NDX", "^DJI", "AAPL", "TSLA", "AMZN", "MSFT"
+]
+
+# --- Multithreaded Execution for Web App Speed ---
+results = []
+with st.spinner("Scanning markets & calculating pivots..."):
+    with ThreadPoolExecutor(max_workers=10) as executor:
+        futures = [executor.submit(process_asset, asset, thin_threshold) for asset in assets]
+        for future in as_completed(futures):
+            res = future.result()
+            if res is not None:
+                results.append(res)
+
+df = pd.DataFrame(results)
+
+# --- Dashboard Components ---
+if not df.empty:
+    col1, col2, col3 = st.columns(3)
+    col1.metric("Assets Scanned", len(df))
+    col2.metric("Dual Thin Combos", len(df[df["Dual Combo (D+W)"] == "🔥 YES"]))
+    col3.metric("Tri Thin Combos", len(df[df["Tri Combo (M+W+D)"] == "🚀 YES"]))
+
+    st.markdown("### 📊 Complete Market Dashboard")
+    st.dataframe(df, use_container_width=True, hide_index=True)
+
+    col_left, col_right = st.columns(2)
+
+    with col_left:
+        st.markdown("### 🚀 Tri Combo Setups (Highest Volatility)")
+        tri_df = df[df["Tri Combo (M+W+D)"] == "🚀 YES"]
+        if not tri_df.empty:
+            st.table(tri_df[["Asset", "Price", "Daily Bias", "Weekly Bias", "Monthly Bias", "Overall Bias"]])
+        else:
+            st.info("No Tri-Combo setups found right now.")
+
+    with col_right:
+        st.markdown("### 🔥 Dual Combo Setups (Daily & Weekly)")
+        dual_df = df[df["Dual Combo (D+W)"] == "🔥 YES"]
+        if not dual_df.empty:
+            st.table(dual_df[["Asset", "Price", "Daily Bias", "Weekly Bias", "Overall Bias"]])
+        else:
+            st.info("No Dual-Combo setups found right now.")
+
+    st.markdown("### 📈 Trend Bias Filter")
+    bias_filter = st.selectbox("Filter by Overall Bias:", ["All", "Bullish 🟢", "Bearish 🔴", "Mixed/Neutral ⚪"])
+    if bias_filter != "All":
+        filtered_df = df[df["Overall Bias"] == bias_filter]
+        st.table(filtered_df[["Asset", "Price", "Daily Bias", "Weekly Bias", "Monthly Bias", "Overall Bias"]])
+else:
+    st.error("No data retrieved. Please check your internet connection or try again later.")
